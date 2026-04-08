@@ -34,7 +34,7 @@ Comics are typically distributed as `.cbz` (zip of PNG/JPEG pages) or as folders
 Requires Python 3.10+.
 
 ```bash
-git clone https://github.com/raymondsryang/image2avif.git
+git clone https://github.com/raysry/image2avif.git
 cd image2avif
 python -m venv .venv
 source .venv/bin/activate
