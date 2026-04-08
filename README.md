@@ -33,18 +33,37 @@
 
 需要 Python 3.10+。
 
+### 方式 A：uv（推荐）
+
+脚本内嵌了 [PEP 723](https://peps.python.org/pep-0723/) 依赖声明，有 [uv](https://github.com/astral-sh/uv) 就能直接跑，不需要 venv：
+
+```bash
+git clone https://github.com/raysry/image2avif.git
+./image2avif/image2avif.py --help      # 首次运行 uv 会自动拉依赖（~20s）
+
+# 放到 PATH 上，任何目录直接 image2avif 调用
+ln -s "$PWD/image2avif/image2avif.py" ~/.local/bin/image2avif
+```
+
+首次之后所有调用都是 <100 ms 热启动，依赖缓存在 `~/.cache/uv/`。
+
+### 方式 B：传统 venv
+
 ```bash
 git clone https://github.com/raysry/image2avif.git
 cd image2avif
 python -m venv .venv
 source .venv/bin/activate
 pip install -r requirements.txt
+python image2avif.py --help
 ```
 
 ## 使用
 
 ```bash
-python image2avif.py INPUT [选项]
+image2avif INPUT [选项]          # 装了符号链接后
+./image2avif.py INPUT [选项]      # 从仓库直接跑
+python image2avif.py INPUT [选项] # venv 方式
 ```
 
 ### 常用场景

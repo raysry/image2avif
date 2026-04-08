@@ -1,4 +1,12 @@
-#!/usr/bin/env python3
+#!/usr/bin/env -S uv run --script
+# /// script
+# requires-python = ">=3.10"
+# dependencies = [
+#     "Pillow>=10.3.0",
+#     "pillow-avif-plugin>=1.4.6",
+#     "tqdm>=4.66.0",
+# ]
+# ///
 """
 image2avif — Batch convert images to AVIF format.
 

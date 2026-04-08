@@ -33,18 +33,37 @@ Comics are typically distributed as `.cbz` (zip of PNG/JPEG pages) or as folders
 
 Requires Python 3.10+.
 
+### Option A: uv (recommended)
+
+The script uses [PEP 723](https://peps.python.org/pep-0723/) inline metadata to declare its dependencies, so if you have [uv](https://github.com/astral-sh/uv) installed it runs with zero setup — no venv, no pip install:
+
+```bash
+git clone https://github.com/raysry/image2avif.git
+./image2avif/image2avif.py --help      # first run: uv fetches deps (~20s)
+
+# Symlink onto your PATH so "image2avif" works from anywhere
+ln -s "$PWD/image2avif/image2avif.py" ~/.local/bin/image2avif
+```
+
+Subsequent invocations are <100 ms warm-start; deps are cached in `~/.cache/uv/`.
+
+### Option B: traditional venv
+
 ```bash
 git clone https://github.com/raysry/image2avif.git
 cd image2avif
 python -m venv .venv
 source .venv/bin/activate
 pip install -r requirements.txt
+python image2avif.py --help
 ```
 
 ## Usage
 
 ```bash
-python image2avif.py INPUT [options]
+image2avif INPUT [options]          # after the PATH symlink
+./image2avif.py INPUT [options]      # straight from the repo
+python image2avif.py INPUT [options] # venv-style
 ```
 
 ### Common cases
