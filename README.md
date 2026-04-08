@@ -92,6 +92,8 @@ python image2avif.py ~/漫画 -j 2
 | `-w`, `--max-width N` | _不限制_ | 最大宽度（像素），超过则等比例缩放 |
 | `-j`, `--jobs N` | CPU 核心数 | 并行编码进程数（上限 64） |
 | `-f`, `--force` | _关闭_ | 允许写入已存在且非空的输出路径 |
+| `--archive-format FMT` | _保持输入格式_ | 指定输出压缩包格式，会同时作用于顶层压缩包和嵌套压缩包。可选：`zip` / `cbz` / `tar` / `tar.gz` / `tgz` / `tar.bz2` / `tbz2` / `tar.xz` / `txz` / `cbt` |
+| `--zip-compress` | _关闭_ | 重打包 `.zip`/`.cbz` 时启用 DEFLATE 压缩。默认 STORED（不压缩），因为 AVIF 已经高度压缩，deflate 通常只省 <2% 却要多花 CPU |
 | `--max-extract-size N` | `10737418240`（10 GiB） | 压缩包声明的最大解压字节数；超过则拒绝解压并原样拷贝（zip bomb 防御）。`0` 关闭检查 |
 | `--log-file PATH` | `image2avif.log`（当前目录） | 日志文件路径 |
 | `-v`, `--verbose` | _关闭_ | 输出 DEBUG 级日志（同时写到日志文件和 stderr） |

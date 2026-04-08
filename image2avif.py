@@ -90,6 +90,29 @@ DEFAULT_MAX_EXTRACT_SIZE = 10 * 1024 ** 3  # 10 GiB
 # (e.g. --jobs 999999) on shared machines and CI.
 MAX_JOBS = 64
 
+# Supported output archive formats for --archive-format.
+# name -> (kind, suffix); kind is either "zip" or "tar".
+ARCHIVE_FORMATS: dict[str, tuple[str, str]] = {
+    "zip":     ("zip", ".zip"),
+    "cbz":     ("zip", ".cbz"),
+    "tar":     ("tar", ".tar"),
+    "tar.gz":  ("tar", ".tar.gz"),
+    "tgz":     ("tar", ".tgz"),
+    "tar.bz2": ("tar", ".tar.bz2"),
+    "tbz2":    ("tar", ".tbz2"),
+    "tar.xz":  ("tar", ".tar.xz"),
+    "txz":     ("tar", ".txz"),
+    "cbt":     ("tar", ".cbt"),
+}
+
+# Recognized archive suffixes for stripping, longest-first so that
+# compound suffixes like ".tar.gz" are matched before ".tar".
+_ARCHIVE_STRIP_SUFFIXES = (
+    ".tar.gz", ".tar.bz2", ".tar.xz",
+    ".tgz", ".tbz2", ".txz",
+    ".tar", ".zip", ".cbz", ".cbt",
+)
+
 
 # ---------- Helpers ----------
 
@@ -109,6 +132,39 @@ def detect_archive_type(path: Path) -> Optional[str]:
 
 def is_image_file(path: Path) -> bool:
     return path.suffix.lower() in IMAGE_EXTENSIONS
+
+
+def _strip_archive_suffix(path: Path) -> Path:
+    """Remove a recognized archive suffix from a path's basename.
+
+    Handles compound suffixes like .tar.gz by checking longest first.
+    If the name does not end in a recognized archive suffix, the path
+    is returned unchanged.
+    """
+    name_lower = path.name.lower()
+    for suf in _ARCHIVE_STRIP_SUFFIXES:
+        if name_lower.endswith(suf):
+            return path.parent / path.name[: -len(suf)]
+    return path
+
+
+def _apply_archive_format(path: Path, archive_format: str) -> Path:
+    """Rewrite a path so its basename uses the given archive format's suffix."""
+    _, new_suffix = ARCHIVE_FORMATS[archive_format]
+    base = _strip_archive_suffix(path)
+    return base.parent / f"{base.name}{new_suffix}"
+
+
+def _tar_mode_for_suffix(suffix: str) -> str:
+    """Return the tarfile.open mode matching an archive suffix."""
+    s = suffix.lower()
+    if s.endswith(".gz") or s.endswith(".tgz"):
+        return "w:gz"
+    if s.endswith(".bz2") or s.endswith(".tbz2"):
+        return "w:bz2"
+    if s.endswith(".xz") or s.endswith(".txz"):
+        return "w:xz"
+    return "w"
 
 
 def count_files(path: Path) -> int:
@@ -295,6 +351,8 @@ class Config:
     quality: int
     max_width: Optional[int]
     max_extract_size: int = DEFAULT_MAX_EXTRACT_SIZE
+    zip_compress: bool = False
+    archive_format: Optional[str] = None  # None = preserve input format
 
 
 class TqdmLogHandler(logging.Handler):
@@ -347,14 +405,24 @@ def process_directory(
                             "copying as-is: %s",
                             MAX_ARCHIVE_DEPTH, entry,
                         )
+                        # Copy-through keeps the original suffix — the bytes
+                        # are the original archive, unchanged.
                         target.parent.mkdir(parents=True, exist_ok=True)
                         shutil.copy2(entry, target)
                         stats.copied += 1
                         pbar.update(1)
                     else:
+                        # If the user requested a different output format,
+                        # rewrite the nested archive's target filename so
+                        # it carries the new extension.
+                        archive_target = target
+                        if config.archive_format:
+                            archive_target = _apply_archive_format(
+                                target, config.archive_format
+                            )
                         stats.archives += 1
                         process_archive(
-                            entry, target, archive_type, config,
+                            entry, archive_target, archive_type, config,
                             pool, pbar, stats, new_depth,
                         )
                         # The archive file itself was counted as 1 unit upstream
@@ -464,12 +532,24 @@ def process_archive(
         process_directory(tmp_in, tmp_out, config, pool, pbar, stats, depth)
 
         # --- Repack ---
+        # If the user requested a different output archive format, resolve
+        # the target kind and mode from ARCHIVE_FORMATS; otherwise preserve
+        # the original archive's kind and compression suffix.
+        if config.archive_format:
+            out_kind, _ = ARCHIVE_FORMATS[config.archive_format]
+        else:
+            out_kind = archive_type
+
         output_archive_path.parent.mkdir(parents=True, exist_ok=True)
         try:
-            if archive_type == "zip":
-                _repack_zip(tmp_out, output_archive_path)
+            if out_kind == "zip":
+                _repack_zip(tmp_out, output_archive_path, config.zip_compress)
             else:
-                _repack_tar(tmp_out, output_archive_path, archive_path)
+                # Derive tar compression mode from the output filename.
+                # For preserve-mode, that matches the original; for format
+                # override, it matches the new suffix.
+                mode = _tar_mode_for_suffix("".join(output_archive_path.suffixes))
+                _repack_tar(tmp_out, output_archive_path, mode)
         except Exception:
             if output_archive_path.exists():
                 try:
@@ -485,8 +565,12 @@ def process_archive(
             pass
 
 
-def _repack_zip(src_dir: Path, out_path: Path) -> None:
-    with zipfile.ZipFile(out_path, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+def _repack_zip(src_dir: Path, out_path: Path, compress: bool = False) -> None:
+    # AVIF payloads are already heavily compressed; deflate usually saves
+    # <2% while burning CPU and can even inflate the file slightly. Default
+    # to STORED (no compression) and let users opt in via --zip-compress.
+    compression = zipfile.ZIP_DEFLATED if compress else zipfile.ZIP_STORED
+    with zipfile.ZipFile(out_path, "w", compression=compression) as zf:
         for root, dirs, files in os.walk(src_dir):
             dirs.sort()
             files.sort()
@@ -497,17 +581,7 @@ def _repack_zip(src_dir: Path, out_path: Path) -> None:
                 zf.write(abs_path, arcname=arcname)
 
 
-def _repack_tar(src_dir: Path, out_path: Path, original: Path) -> None:
-    # Preserve compression mode from original filename
-    suffixes = "".join(s.lower() for s in original.suffixes)
-    if suffixes.endswith(".gz") or suffixes.endswith(".tgz"):
-        mode = "w:gz"
-    elif suffixes.endswith(".bz2") or suffixes.endswith(".tbz2"):
-        mode = "w:bz2"
-    elif suffixes.endswith(".xz") or suffixes.endswith(".txz"):
-        mode = "w:xz"
-    else:
-        mode = "w"
+def _repack_tar(src_dir: Path, out_path: Path, mode: str) -> None:
     with tarfile.open(out_path, mode) as tf:
         for root, dirs, files in os.walk(src_dir):
             dirs.sort()
@@ -523,45 +597,64 @@ def _repack_tar(src_dir: Path, out_path: Path, original: Path) -> None:
 def build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(
         prog="image2avif",
-        description="Batch convert images in directories and archives to AVIF.",
+        description="批量将目录或压缩包内的图片转换为 AVIF 格式。",
     )
-    p.add_argument("input", type=Path, help="Input directory, archive, or image file")
+    p.add_argument(
+        "input", type=Path,
+        help="输入路径:目录、压缩包或单张图片文件",
+    )
     p.add_argument(
         "-o", "--output", type=Path, default=None,
-        help="Output path. Default: <input>_avif[suffix] alongside input.",
+        help="输出路径。默认在输入旁边生成 <input>_avif[后缀]",
     )
     p.add_argument(
         "-q", "--quality", type=int, default=75,
-        help="AVIF quality 0-100 (default: 75, comic-friendly).",
+        help="AVIF 质量 0-100(默认 75,漫画推荐值)",
     )
     p.add_argument(
         "-w", "--max-width", type=int, default=None,
-        help="Max image width in pixels. Larger images are scaled proportionally.",
+        help="图片最大宽度(像素),超过则按比例缩放;默认不限制",
     )
     p.add_argument(
         "-j", "--jobs", type=int, default=os.cpu_count() or 1,
-        help=f"Parallel encoding workers (default: CPU count; capped at {MAX_JOBS}).",
+        help=f"并行编码进程数(默认为 CPU 核心数,上限 {MAX_JOBS})",
     )
     p.add_argument(
         "-f", "--force", action="store_true",
-        help="Allow writing into an existing non-empty output path.",
+        help="允许写入已存在且非空的输出路径",
+    )
+    p.add_argument(
+        "--archive-format", choices=sorted(ARCHIVE_FORMATS.keys()),
+        default=None,
+        help=(
+            "指定输出压缩包格式,会同时作用于顶层和嵌套压缩包。"
+            "可选:zip / cbz / tar / tar.gz / tgz / tar.bz2 / tbz2 / "
+            "tar.xz / txz / cbt。默认保持与输入一致"
+        ),
+    )
+    p.add_argument(
+        "--zip-compress", action="store_true",
+        help=(
+            "重打包 .zip/.cbz 时启用 DEFLATE 压缩。"
+            "默认 STORED(不压缩),因为 AVIF 已高度压缩,"
+            "deflate 通常只省 <2%% 却很费 CPU"
+        ),
     )
     p.add_argument(
         "--max-extract-size", type=int, default=DEFAULT_MAX_EXTRACT_SIZE,
         help=(
-            "Max declared uncompressed size of an archive, in bytes. "
-            "Archives exceeding this are rejected (zip-bomb defense) and "
-            f"copied through unchanged. Default: {DEFAULT_MAX_EXTRACT_SIZE} "
-            "(10 GiB). Set to 0 to disable."
+            "压缩包头部声明的最大解压字节数,超过则拒绝解压并原样拷贝"
+            f"(zip bomb 防御)。默认 {DEFAULT_MAX_EXTRACT_SIZE} "
+            "(10 GiB),设为 0 关闭检查"
         ),
     )
     p.add_argument(
         "--log-file", type=Path, default=Path("image2avif.log"),
-        help="Log file path (default: image2avif.log in current dir).",
+        help="日志文件路径(默认当前目录下 image2avif.log)",
     )
     p.add_argument(
         "-v", "--verbose", action="store_true",
-        help="Enable DEBUG logging (everything goes to file + stderr).",
+        help="输出 DEBUG 级日志(同时写入日志文件和 stderr)",
     )
     return p
 
@@ -580,12 +673,29 @@ def _output_has_content(output_path: Path) -> bool:
     return True  # symlink / device / unknown
 
 
-def default_output(input_path: Path) -> Path:
+def default_output(
+    input_path: Path, archive_format: Optional[str] = None,
+) -> Path:
     """Pick a sensible default output path based on input type."""
     if input_path.is_dir():
         return input_path.parent / f"{input_path.name}_avif"
     # Single file
     if detect_archive_type(input_path):
+        if archive_format:
+            # Use the requested format's suffix, stripping any recognized
+            # archive suffix from the original. For unknown archive
+            # extensions, fall back to Path.suffixes-based stem.
+            base = _strip_archive_suffix(input_path)
+            if base == input_path:
+                suffixes = "".join(input_path.suffixes)
+                stem = (
+                    input_path.name[:-len(suffixes)] if suffixes
+                    else input_path.name
+                )
+                base = input_path.parent / stem
+            _, new_suffix = ARCHIVE_FORMATS[archive_format]
+            return base.parent / f"{base.name}_avif{new_suffix}"
+        # Preserve original suffixes.
         suffixes = "".join(input_path.suffixes)
         stem = input_path.name[:-len(suffixes)] if suffixes else input_path.name
         return input_path.parent / f"{stem}_avif{suffixes}"
@@ -630,7 +740,8 @@ def main() -> int:
         return 2
 
     output_path: Path = (
-        args.output.resolve() if args.output else default_output(input_path)
+        args.output.resolve() if args.output
+        else default_output(input_path, args.archive_format)
     )
 
     # Safety: output must not be inside input (would recurse forever)
@@ -677,6 +788,8 @@ def main() -> int:
         quality=args.quality,
         max_width=args.max_width,
         max_extract_size=max(0, args.max_extract_size),
+        zip_compress=args.zip_compress,
+        archive_format=args.archive_format,
     )
     stats = Stats()
 

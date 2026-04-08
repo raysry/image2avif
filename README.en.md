@@ -92,6 +92,8 @@ python image2avif.py ~/Manga -j 2
 | `-w`, `--max-width N` | _none_ | Cap image width in pixels; larger images scaled proportionally |
 | `-j`, `--jobs N` | CPU count | Parallel encoding workers (capped at 64) |
 | `-f`, `--force` | _off_ | Allow writing into an existing non-empty output path |
+| `--archive-format FMT` | _preserve input_ | Output archive format. Applies to both top-level and nested archives. One of: `zip` / `cbz` / `tar` / `tar.gz` / `tgz` / `tar.bz2` / `tbz2` / `tar.xz` / `txz` / `cbt` |
+| `--zip-compress` | _off_ | Use DEFLATE when repacking `.zip`/`.cbz`. Default is STORED (no compression) because AVIF payloads are already heavily compressed — deflate typically saves <2% while burning CPU |
 | `--max-extract-size N` | `10737418240` (10 GiB) | Reject archives whose header-declared uncompressed size exceeds N bytes (zip-bomb defense). Rejected archives are copied through. `0` disables the check |
 | `--log-file PATH` | `image2avif.log` (cwd) | Log file path |
 | `-v`, `--verbose` | _off_ | DEBUG-level logging to file and stderr |
