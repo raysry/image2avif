@@ -29,6 +29,7 @@ Requires: Pillow, pillow-avif-plugin, tqdm
 from __future__ import annotations
 
 import argparse
+import io
 import logging
 import os
 import shutil
@@ -167,17 +168,146 @@ def _tar_mode_for_suffix(suffix: str) -> str:
     return "w"
 
 
+def _sniff_archive_from_header(header: bytes) -> Optional[str]:
+    """Identify zip / tar from magic-number bytes. Returns 'zip' / 'tar' / None.
+
+    Compressed tars (.tar.gz / .tar.bz2 / .tar.xz) are reported as 'tar'
+    since tarfile.open("r:*") auto-detects the compression.
+    """
+    if len(header) >= 4 and header[:4] in (
+        b"PK\x03\x04", b"PK\x05\x06", b"PK\x07\x08",
+    ):
+        return "zip"
+    # plain tar: 'ustar' at offset 257 in the first 512-byte header
+    if len(header) >= 262 and header[257:262] == b"ustar":
+        return "tar"
+    # gzip / bzip2 / xz streams — in this tool's context these are
+    # almost always tar.gz / tar.bz2 / tar.xz
+    if len(header) >= 2 and header[:2] == b"\x1f\x8b":
+        return "tar"
+    if len(header) >= 3 and header[:3] == b"BZh":
+        return "tar"
+    if len(header) >= 6 and header[:6] == b"\xfd7zXZ\x00":
+        return "tar"
+    return None
+
+
+def _count_archive_interior(source, archive_type: str, depth: int) -> int:
+    """Count file-unit work items inside an archive, recursing into nested.
+
+    `source` is either a Path or a seekable file-like object (BytesIO).
+    `depth` is the nesting level of THIS archive (top-level archive = 1).
+    Directory entries are ignored. Nested archives contribute
+    `1 + interior_count` each, matching how `process_directory` updates
+    pbar: once for the archive itself plus once per interior file.
+    Returns 0 if the archive cannot be read — best effort.
+    """
+    try:
+        if archive_type == "zip":
+            return _count_zip_interior(source, depth)
+        return _count_tar_interior(source, depth)
+    except (OSError, zipfile.BadZipFile, tarfile.TarError, EOFError) as e:
+        log.debug("pre-scan: cannot count archive: %s", e)
+        return 0
+
+
+def _count_zip_interior(source, depth: int) -> int:
+    total = 0
+    with zipfile.ZipFile(source) as zf:
+        for info in zf.infolist():
+            if info.is_dir():
+                continue
+            nested_type = None
+            if depth < MAX_ARCHIVE_DEPTH:
+                try:
+                    with zf.open(info) as stream:
+                        nested_type = _sniff_archive_from_header(stream.read(512))
+                except (OSError, zipfile.BadZipFile):
+                    nested_type = None
+            if nested_type:
+                try:
+                    with zf.open(info) as stream:
+                        buf = io.BytesIO(stream.read())
+                    total += 1 + _count_archive_interior(buf, nested_type, depth + 1)
+                    continue
+                except (OSError, zipfile.BadZipFile, tarfile.TarError):
+                    total += 1
+                    continue
+            total += 1
+    return total
+
+
+def _count_tar_interior(source, depth: int) -> int:
+    total = 0
+    if isinstance(source, (str, Path)):
+        tf = tarfile.open(source, "r:*")
+    else:
+        tf = tarfile.open(fileobj=source, mode="r:*")
+    with tf:
+        for info in tf.getmembers():
+            if not info.isfile():
+                continue
+            nested_type = None
+            if depth < MAX_ARCHIVE_DEPTH:
+                try:
+                    stream = tf.extractfile(info)
+                    if stream is not None:
+                        nested_type = _sniff_archive_from_header(stream.read(512))
+                        stream.close()
+                except (OSError, tarfile.TarError):
+                    nested_type = None
+            if nested_type:
+                try:
+                    stream = tf.extractfile(info)
+                    if stream is None:
+                        total += 1
+                        continue
+                    buf = io.BytesIO(stream.read())
+                    stream.close()
+                    total += 1 + _count_archive_interior(buf, nested_type, depth + 1)
+                    continue
+                except (OSError, tarfile.TarError):
+                    total += 1
+                    continue
+            total += 1
+    return total
+
+
 def count_files(path: Path) -> int:
-    """Count regular files in a tree. Does not expand archives."""
+    """Count file-unit work items for the progress bar.
+
+    Recurses into archives so the pbar total is stable from the start.
+    Counting model matches how process_directory / process_archive update
+    the progress bar: each regular file contributes 1; each archive
+    contributes 1 (the archive itself) plus the recursive count of its
+    interior (up to MAX_ARCHIVE_DEPTH, beyond which archives are
+    copy-through single units).
+    """
     if path.is_file():
+        archive_type = detect_archive_type(path)
+        if archive_type:
+            # Top-level archive: depth=1 for its interior scan
+            return 1 + _count_archive_interior(path, archive_type, 1)
         return 1
     if not path.is_dir():
         return 0
     total = 0
     try:
         for entry in path.rglob("*"):
-            if entry.is_file():
-                total += 1
+            try:
+                if entry.is_symlink():
+                    total += 1  # will be skipped w/ warning but consumes 1 unit
+                    continue
+                if not entry.is_file():
+                    continue
+                archive_type = detect_archive_type(entry)
+                if archive_type:
+                    total += 1 + _count_archive_interior(entry, archive_type, 1)
+                else:
+                    total += 1
+            except OSError:
+                # Unreadable entry — skip silently; actual run will warn.
+                continue
     except OSError as e:
         log.warning("count_files error on %s: %s", path, e)
     return total
@@ -523,10 +653,10 @@ def process_archive(
             stats.archives -= 1
             return
 
-        # Expand pbar total now that we know the real contents count
-        extra_files = count_files(tmp_in)
-        pbar.total = (pbar.total or 0) + extra_files
-        pbar.refresh()
+        # The progress bar total was computed up-front by the deep
+        # pre-scan in main(), so we do NOT grow it here. Any drift from
+        # the pre-scan (e.g. a nested archive the pre-scan could not
+        # read) simply shows as over/undershoot at the end.
 
         # --- Recurse (archive interior lives at the same nesting depth) ---
         process_directory(tmp_in, tmp_out, config, pool, pbar, stats, depth)

@@ -23,7 +23,7 @@ Comics are typically distributed as `.cbz` (zip of PNG/JPEG pages) or as folders
 - **Nested archives** processed recursively (archives inside archives)
 - **Optional max-width resizing** (`--max-width N`); aspect ratio preserved, smaller images left untouched
 - **Parallel encoding** via process pool (`-j` / `--jobs`)
-- **Progress bar** (tqdm) with live updates as archives are expanded
+- **Stable progress bar** (tqdm): the total is computed up-front by a recursive pre-scan that peeks into archives (including nested ones), so the denominator stays fixed throughout the run
 - **mtime preserved** on every output file and archive — important for readers that sort by date
 - **Robust**: failures are logged as warnings and processing continues; corrupt pages don't abort the run
 - **Non-image files** (`ComicInfo.xml`, `info.txt`, etc.) are copied as-is
